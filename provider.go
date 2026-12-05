@@ -13,6 +13,10 @@ import (
 )
 
 // Provider facilitates DNS record manipulation with enum.
+//
+// Every change waits until enum has carried it out and fails with enum's
+// reason if it did not succeed. Without a deadline on the context, a change
+// gives up after 5 minutes.
 type Provider struct {
 	// APIKey of a service account.
 	APIKey string `json:"api_key,omitempty"`
@@ -29,9 +33,9 @@ func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record
 		return nil, err
 	}
 
-	sets, err := p.listRecordSets(ctx, zoneID)
+	sets, err := p.listRecordSets(ctx, zoneID, "", "")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("enum: listing records of %s: %w", zone, err)
 	}
 
 	var records []libdns.Record
@@ -56,17 +60,17 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 	for _, record := range records {
 		rr := record.RR()
 
-		set, err := p.addRecordSetValue(ctx, zoneID, apiName(rr.Name, zone), rr.Type, ttlSeconds(rr.TTL), apiContent(rr))
+		set, err := p.addRecordSetValue(ctx, zoneID, apiName(rr.Name, zone), rr.Type, apiTTL(rr.TTL), apiContent(rr))
 		if err != nil {
-			return added, err
+			return added, fmt.Errorf("enum: adding %s %s: %w", rr.Type, rr.Name, err)
 		}
 
-		r, _ := libdns.RR{
-			Name: rr.Name,
-			TTL:  time.Duration(set.TTL) * time.Second,
-			Type: rr.Type,
-			Data: rr.Data,
-		}.Parse()
+		ttl := rr.TTL
+		if set.TimeToLive != "" {
+			ttl = parseTTL(set.TimeToLive)
+		}
+
+		r, _ := libdns.RR{Name: rr.Name, TTL: ttl, Type: rr.Type, Data: rr.Data}.Parse()
 
 		added = append(added, r)
 	}
@@ -95,7 +99,7 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 
 		set, ok := sets[k]
 		if !ok {
-			set = &recordSet{Name: k.name, Type: k.typ, TTL: ttlSeconds(rr.TTL)}
+			set = &recordSet{Name: k.name, Type: k.typ, TimeToLive: apiTTL(rr.TTL)}
 			sets[k] = set
 			order = append(order, k)
 		}
@@ -105,12 +109,9 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 
 	var results []libdns.Record
 	for _, k := range order {
-		set, err := p.updateRecordSet(ctx, zoneID, *sets[k])
-		if isNotFound(err) {
-			set, err = p.createRecordSet(ctx, zoneID, *sets[k])
-		}
+		set, err := p.setRecordSet(ctx, zoneID, *sets[k])
 		if err != nil {
-			return results, err
+			return results, fmt.Errorf("enum: setting %s %s: %w", k.typ, k.name, err)
 		}
 
 		for _, r := range libdnsRecords(set, zone) {
@@ -121,6 +122,23 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 	return results, nil
 }
 
+// setRecordSet replaces the record set with this name and type, or creates it.
+func (p *Provider) setRecordSet(ctx context.Context, zoneID string, set recordSet) (recordSet, error) {
+	existing, err := p.listRecordSets(ctx, zoneID, set.Name, set.Type)
+	if err != nil {
+		return recordSet{}, err
+	}
+
+	if len(existing) > 0 {
+		updated, err := p.updateRecordSet(ctx, existing[0].ID, set)
+		if !isNotFound(err) {
+			return updated, err
+		}
+	}
+
+	return p.createRecordSet(ctx, zoneID, set)
+}
+
 // DeleteRecords deletes the specified records from the zone. It returns the records that were deleted.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
 	zoneID, err := p.getZoneID(ctx, zone)
@@ -128,9 +146,9 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 		return nil, err
 	}
 
-	sets, err := p.listRecordSets(ctx, zoneID)
+	sets, err := p.listRecordSets(ctx, zoneID, "", "")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("enum: listing records of %s: %w", zone, err)
 	}
 
 	var deleted []libdns.Record
@@ -140,8 +158,9 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 				continue
 			}
 
-			if err := p.removeRecordSetValue(ctx, zoneID, set.Name, set.Type, existing.content); err != nil {
-				return deleted, err
+			err := p.removeRecordSetValue(ctx, zoneID, set.Name, set.Type, existing.content)
+			if err != nil && !isNotFound(err) {
+				return deleted, fmt.Errorf("enum: deleting %s %s: %w", set.Type, set.Name, err)
 			}
 
 			deleted = append(deleted, existing.record)
@@ -152,9 +171,13 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 }
 
 func (p *Provider) ListZones(ctx context.Context) ([]libdns.Zone, error) {
+	if err := p.checkConfig(); err != nil {
+		return nil, err
+	}
+
 	zones, err := p.listZones(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("enum: listing zones: %w", err)
 	}
 
 	result := make([]libdns.Zone, 0, len(zones))
@@ -165,12 +188,20 @@ func (p *Provider) ListZones(ctx context.Context) ([]libdns.Zone, error) {
 	return result, nil
 }
 
-func (p *Provider) getZoneID(ctx context.Context, zone string) (string, error) {
+func (p *Provider) checkConfig() error {
 	if p.APIKey == "" || p.ProjectID == "" {
-		return "", errors.New("enum: api_key and project_id are required")
+		return errors.New("enum: api_key and project_id are required")
 	}
 
-	z, err := p.getZoneByName(ctx, strings.TrimSuffix(strings.ToLower(zone), "."))
+	return nil
+}
+
+func (p *Provider) getZoneID(ctx context.Context, zone string) (string, error) {
+	if err := p.checkConfig(); err != nil {
+		return "", err
+	}
+
+	z, err := p.findZone(ctx, strings.TrimSuffix(strings.ToLower(zone), "."))
 	if err != nil {
 		return "", fmt.Errorf("enum: looking up zone %s: %w", zone, err)
 	}
@@ -185,7 +216,7 @@ type existingRecord struct {
 
 func libdnsRecords(set recordSet, zone string) []existingRecord {
 	name := libdns.RelativeName(set.Name, strings.ToLower(zone))
-	ttl := time.Duration(set.TTL) * time.Second
+	ttl := parseTTL(set.TimeToLive)
 
 	var records []existingRecord
 	for _, v := range set.Records {
@@ -234,8 +265,19 @@ func apiContent(rr libdns.RR) string {
 	return rr.Data
 }
 
-func ttlSeconds(ttl time.Duration) int {
-	return int(ttl / time.Second)
+// apiTTL returns the TTL as an API duration such as "300s". A TTL of 0 is left
+// out, so enum uses the per-type default.
+func apiTTL(ttl time.Duration) string {
+	if ttl < time.Second {
+		return ""
+	}
+
+	return fmt.Sprintf("%ds", int(ttl/time.Second))
+}
+
+func parseTTL(s string) time.Duration {
+	d, _ := time.ParseDuration(s)
+	return d
 }
 
 // Interface guards

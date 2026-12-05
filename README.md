@@ -29,6 +29,7 @@ records, err := provider.AppendRecords(ctx, "example.com.", []libdns.Record{
 
 ## Caveats
 
+- Every change waits until enum has carried it out and returns enum's reason if it failed, such as `RECORD_SET_CONFLICT`. Without a deadline on the context, a change gives up after 5 minutes.
 - Supported record types: A, AAAA, CAA, CNAME, MX, NS, SRV and TXT.
 - enum stores records as record sets (name, type) with one TTL. `AppendRecords` keeps the TTL of an existing set. `SetRecords` uses the TTL of the first record of each set.
 - A TTL of 0 uses the per-type default (300s for A and AAAA, 86400s for NS, 3600s otherwise). Other TTLs must be at least 60s, or 3600s for NS.
